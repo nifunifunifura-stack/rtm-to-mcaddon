@@ -402,8 +402,8 @@ class BedrockGeometryExporter:
         self.vertex_map: Dict[Tuple, int] = {}  # (pos, normal, uv) -> index
         self.material_textures: Dict[int, str] = {}  # material_idx -> texture_path
 
-    def export(self, output_path: str, options: Optional[Dict] = None) -> None:
-        """Export to Bedrock geometry JSON."""
+    def export(self, output_path: str, options: Optional[Dict] = None) -> Dict:
+        """Export to Bedrock geometry JSON and return geometry data."""
         opts = options or {}
         normalize_uvs = opts.get('normalize_uvs', True)
         skip_normals = opts.get('skip_normals', False)
@@ -436,6 +436,8 @@ class BedrockGeometryExporter:
 
         with open(output_path, 'w', encoding='utf-8') as f:
             json.dump(geometry, f, indent=2, ensure_ascii=False)
+
+        return geometry
 
     def _collect_geometry(self, normalize_uvs: bool, skip_normals: bool) -> None:
         """Collect all vertices, normals, UVs, and faces from MQO objects."""
