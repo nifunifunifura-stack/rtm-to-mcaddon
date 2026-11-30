@@ -313,30 +313,129 @@ def resolve_texture_path(texture_path: str, mqo_dir: str, texture_base_dirs: Lis
 
 
 # =============================================================================
+# Texture Atlas Builder (for multi-texture support)
+# =============================================================================
+
+class TextureAtlasBuilder:
+    """Build texture atlas from multiple texture files."""
+
+    def __init__(self, max_size: int = 1024):
+        self.max_size = max_size
+        self.textures: List[Dict] = []
+
+    def add_texture(self, path: str, name: str) -> None:
+        """Add texture to atlas."""
+        try:
+            from PIL import Image
+            img = Image.open(path)
+            self.textures.append({
+                'name': name,
+                'path': path,
+                'image': img,
+                'width': img.width,
+                'height': img.height
+            })
+        except Exception as e:
+            print(f"Warning: Could not load texture {path}: {e}")
+
+    def build(self, output_path: str) -> Dict[str, Tuple[float, float, float, float]]:
+        """Build atlas and return UV mappings for each texture."""
+        if not self.textures:
+            return {}
+
+        try:
+            import numpy as np
+        except ImportError:
+            np = None
+
+        # Simple grid packing
+        n = len(self.textures)
+        if np is not None:
+            cols = int(np.ceil(np.sqrt(n)))
+            rows = int(np.ceil(n / cols))
+        else:
+            cols = int(math.ceil(math.sqrt(n)))
+            rows = int(math.ceil(n / cols))
+
+        cell_w = self.max_size // cols
+        cell_h = self.max_size // rows
+
+        from PIL import Image
+        atlas = Image.new('RGBA', (self.max_size, self.max_size), (0, 0, 0, 0))
+        uv_map = {}
+
+        for i, tex in enumerate(self.textures):
+            col = i % cols
+            row = i // cols
+
+            # Resize texture to fit cell
+            img = tex['image']
+            img_resized = img.resize((cell_w, cell_h), Image.Resampling.LANCZOS)
+
+            x = col * cell_w
+            y = row * cell_h
+            atlas.paste(img_resized, (x, y))
+
+            # UV coordinates (normalized)
+            u1 = x / self.max_size
+            v1 = y / self.max_size
+            u2 = (x + cell_w) / self.max_size
+            v2 = (y + cell_h) / self.max_size
+
+            uv_map[tex['name']] = (u1, v1, u2, v2)
+
+        atlas.save(output_path)
+        return uv_map
+
+
+# =============================================================================
 # Bedrock Geometry Exporter (Meshy-compatible)
 # =============================================================================
 
 class BedrockGeometryExporter:
     """Export to Bedrock geometry format (compatible with Meshy plugin)."""
 
-    def __init__(self, mqo_data: Dict[str, Any], texture_atlas: Optional[Dict] = None):
+    def __init__(self, mqo_data: Dict[str, Any]):
         self.mqo_data = mqo_data
-        self.texture_atlas = texture_atlas
         self.positions: List[List[float]] = []
         self.normals: List[List[float]] = []
         self.uvs: List[List[float]] = []
         self.polys: List[List[List[int]]] = []
         self.vertex_map: Dict[Tuple, int] = {}
         self.material_textures: Dict[int, str] = {}
+        self.face_material_map: List[int] = []  # Track material per face
 
-    def export(self, output_path: str, options: Optional[Dict] = None) -> Dict:
+    def export(self, output_path: str, options: Optional[Dict] = None, texture_base_dirs: Optional[List[str]] = None) -> Dict:
         """Export to Bedrock geometry JSON and return geometry data."""
         opts = options or {}
         normalize_uvs = opts.get('normalize_uvs', True)
         skip_normals = opts.get('skip_normals', False)
-        force_multi_texture = opts.get('force_multi_texture', False)
+        build_atlas = opts.get('build_atlas', False)
+        atlas_size = opts.get('atlas_size', 1024)
 
+        # Collect geometry first (with original UVs)
         self._collect_geometry(normalize_uvs, skip_normals)
+
+        # Build texture atlas if requested
+        atlas_uv_map = None
+        atlas_path = None
+        if build_atlas and texture_base_dirs:
+            atlas_builder = TextureAtlasBuilder(atlas_size)
+            # Add all unique material textures
+            for mat_idx, tex_path in self.material_textures.items():
+                resolved = resolve_texture_path(tex_path, "", texture_base_dirs)
+                if resolved:
+                    name = os.path.splitext(os.path.basename(resolved))[0]
+                    atlas_builder.add_texture(resolved, name)
+
+            if atlas_builder.textures:
+                atlas_path = str(Path(output_path).parent / f"{Path(output_path).stem}_atlas.png")
+                atlas_uv_map = atlas_builder.build(atlas_path)
+                print(f"  Built texture atlas: {atlas_path} ({len(atlas_builder.textures)} textures)")
+
+        # Remap UVs to atlas if available
+        if atlas_uv_map:
+            self._remap_uvs_to_atlas(atlas_uv_map)
 
         geometry = {
             "format_version": "1.16.0",
@@ -354,11 +453,19 @@ class BedrockGeometryExporter:
             }]
         }
 
-        # Add multi-texture support if enabled
-        if force_multi_texture:
-            textures = self._build_texture_list()
-            if textures:
-                geometry["minecraft:geometry"][0]["description"]["textures"] = textures
+        # Add single texture reference (atlas or first material)
+        if atlas_uv_map:
+            atlas_name = os.path.splitext(os.path.basename(atlas_path))[0]
+            geometry["minecraft:geometry"][0]["description"]["textures"] = {
+                "default": atlas_name
+            }
+        elif self.material_textures:
+            # Fallback: use first texture
+            first_tex = list(self.material_textures.values())[0]
+            tex_name = os.path.splitext(os.path.basename(first_tex))[0]
+            geometry["minecraft:geometry"][0]["description"]["textures"] = {
+                "default": tex_name
+            }
 
         with open(output_path, 'w', encoding='utf-8') as f:
             json.dump(geometry, f, indent=2, ensure_ascii=False)
@@ -465,6 +572,32 @@ class BedrockGeometryExporter:
                     # Pad to quad by duplicating first vertex
                     poly.append(poly[0])
                     self.polys.append(poly)
+                    self.face_material_map.append(mat_idx)
+
+    def _remap_uvs_to_atlas(self, atlas_uv_map: Dict[str, Tuple[float, float, float, float]]) -> None:
+        """Remap UV coordinates from per-texture space to atlas space."""
+        # Create material index -> atlas UV mapping
+        mat_atlas_uv = {}
+        for mat_idx, tex_path in self.material_textures.items():
+            tex_name = os.path.splitext(os.path.basename(tex_path))[0]
+            if tex_name in atlas_uv_map:
+                mat_atlas_uv[mat_idx] = atlas_uv_map[tex_name]
+
+        # Remap each vertex's UV based on its face's material
+        for i, mat_idx in enumerate(self.face_material_map):
+            if mat_idx not in mat_atlas_uv:
+                continue
+            u1, v1, u2, v2 = mat_atlas_uv[mat_idx]
+            # Each poly has 4 vertices
+            base_idx = i * 4
+            for j in range(4):
+                if base_idx + j < len(self.uvs):
+                    # Original UV in 0-1 space
+                    orig_u, orig_v = self.uvs[base_idx + j]
+                    # Map to atlas cell
+                    new_u = u1 + orig_u * (u2 - u1)
+                    new_v = v1 + orig_v * (v2 - v1)
+                    self.uvs[base_idx + j] = [new_u, new_v]
 
     def _build_meshes(self, skip_normals: bool) -> List[Dict]:
         """Build mesh definitions."""
@@ -479,14 +612,6 @@ class BedrockGeometryExporter:
         }
 
         return [mesh]
-
-    def _build_texture_list(self) -> Dict[str, str]:
-        """Build texture mapping for multi-texture support."""
-        textures = {}
-        for mat_idx, tex_path in self.material_textures.items():
-            tex_name = os.path.splitext(os.path.basename(tex_path))[0]
-            textures[f"texture_{mat_idx}"] = tex_name
-        return textures
 
 
 # =============================================================================
@@ -532,6 +657,7 @@ class MTCResourcePackGenerator:
         """Collect model info from conversion results."""
         # Copy geo.json files to models/entity/
         models_entity = self.output_dir / "models" / "entity"
+        textures_entity = self.output_dir / "textures" / "entity"
         for model_name, info in self.model_results.items():
             geo_path = Path(info["geo_path"])
             if geo_path.exists():
@@ -541,6 +667,18 @@ class MTCResourcePackGenerator:
                 out_path = models_entity / f"{model_name}.geo.json"
                 with open(out_path, 'w', encoding='utf-8') as f:
                     json.dump(geo_data, f, indent=2, ensure_ascii=False)
+
+                # Copy atlas texture if exists
+                atlas_src = geo_path.parent / f"{geo_path.stem}_atlas.png"
+                if atlas_src.exists():
+                    atlas_dst = textures_entity / f"{model_name}_atlas.png"
+                    shutil.copy2(atlas_src, atlas_dst)
+                    # Update geometry texture reference to match copied name
+                    geo_data["minecraft:geometry"][0]["description"]["textures"] = {
+                        "default": f"{model_name}_atlas"
+                    }
+                    with open(out_path, 'w', encoding='utf-8') as f:
+                        json.dump(geo_data, f, indent=2, ensure_ascii=False)
 
                 self.models.append({
                     "name": model_name,
@@ -558,7 +696,7 @@ class MTCResourcePackGenerator:
             geo_id = model["geo_identifier"]
 
             textures = {
-                "default": f"textures/entity/{name}",
+                "default": f"textures/entity/{name}_atlas",
             }
             for i in range(5):
                 textures[f"mtc_hlglow_k{i}"] = f"textures/entity/mtc_hlglow_s1_k{i}"
@@ -1515,10 +1653,11 @@ class RTMToMCAddonConverter:
                 exporter.export(str(geo_path), {
                     'normalize_uvs': True,
                     'skip_normals': False,
-                    'force_multi_texture': True,
-                    'texture_width': 256,
-                    'texture_height': 256,
-                })
+                    'build_atlas': True,
+                    'atlas_size': 1024,
+                    'texture_width': 1024,
+                    'texture_height': 1024,
+                }, texture_base_dirs=[str(d) for d in texture_base_dirs])
 
                 self.copy_textures(mqo_data, texture_base_dirs, model_name, model_path)
 
