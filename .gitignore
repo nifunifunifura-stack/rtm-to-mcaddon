@@ -1,0 +1,31 @@
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Output directories
+batch_output/
+mtc_e231_output/
+mtc_e231_bp/
+output_mcaddon/
+extracted2/
+*.mcaddon
+
+# Temporary files
+*.tmp
+*.temp
+temp/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Downloaded files
+/config/Downloads/
